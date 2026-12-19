@@ -153,6 +153,7 @@ function tempsOfItems(ids) {
 }
 function rainOfItems(ids) {
   const items = ids.map(itemById).filter(Boolean);
+  if (items.some(i => i.fragile)) return false;                 // une pièce qui craint la pluie : tenue non adaptée
   const outer = items.filter(i => roleOf(i) === 'veste');
   const shoes = items.filter(i => roleOf(i) === 'chaussures');
   return (outer.length ? outer.some(i => i.rain) : true) && (shoes.length ? shoes.every(i => i.rain) : true);
@@ -225,6 +226,20 @@ const tripTitle = t => t.name || t.legs.map(l => l.city).join(' → ');
 function essentialsFor(trip) {
   const n = tripTotalDays(trip) + 1;
   return S.essentials.map(s => s.replace('{n}', n));
+}
+
+/* ---------- météo saisie à la main ---------- */
+const MANUAL_T = { froid: [5, 0], frais: [12, 6], doux: [19, 12], chaud: [27, 18] };   // tmax, tmin représentatifs de chaque classe
+const newLeg = () => ({ id: uid(), city: '', lat: null, lon: null, days: 2, styles: [defaultStyle()], manual: !navigator.onLine, mTemp: 'doux', mRain: false });
+function manualWeather(leg, dates) {
+  const [mx, mn] = MANUAL_T[leg.mTemp] || MANUAL_T.doux; const out = {};
+  dates.forEach(d => { out[d] = { tmax: mx, tmin: mn, rain: leg.mRain ? 5 : 0, prob: leg.mRain ? 90 : 0, src: 'manuel' }; });
+  return out;
+}
+function wText(w, hasW) {
+  if (!hasW) return 'météo non récupérée';
+  if (w.src === 'manuel') return 'Météo saisie à la main';
+  return Math.round(w.tmin) + '° / ' + Math.round(w.tmax) + '°' + (w.rain >= 0.5 ? ' · ' + Math.round(w.rain) + ' mm' : '') + (w.src === 'an dernier' ? ' · repère an dernier' : w.src === 'normale' ? ' · normale de saison' : '');
 }
 
 /* ---------- météo ---------- */
@@ -340,17 +355,29 @@ function itemSheet(existing, defaults = {}) {
   drawPhoto();
   const name = h('input', { type: 'text', value: it.name, placeholder: 'ex. Jean droit bleu', oninput: e => it.name = e.target.value });
   const rain = h('input', { type: 'checkbox', checked: it.rain, onchange: e => it.rain = e.target.checked });
+  const fragile = h('input', { type: 'checkbox', checked: !!it.fragile, onchange: e => it.fragile = e.target.checked });
+  const rainBox = h('div', {});
+  // vestes et chaussures : « résiste à la pluie ». Autres pièces : « craint la pluie » (matière fragile, déteint…)
+  const drawRain = () => {
+    const r = roleOf(it);
+    rainBox.replaceChildren((r === 'veste' || r === 'chaussures')
+      ? h('label', { class: 'switch' }, rain, h('span', {}, 'Résiste à la pluie' + (r === 'veste' ? ' (imperméable, coupe-vent…)' : ' (bottines, chaussures étanches…)')))
+      : h('div', {}, h('label', { class: 'switch' }, fragile, h('span', {}, 'Craint vraiment la pluie')),
+          h('small', {}, 'Matière sensible à l\'humidité, risque de déteindre… Les tenues avec cette pièce ne seront pas proposées les jours de pluie.')));
+  };
+  drawRain();
   const body = h('div', {},
     preview, cam, gal,
     h('div', { class: 'photo-actions' }, h('button', { class: 'btn', type: 'button', onclick: () => cam.click() }, '📷 Photo'), h('button', { class: 'btn', type: 'button', onclick: () => gal.click() }, '🖼️ Galerie')),
     h('label', { class: 'f' }, 'Nom (facultatif)'), name,
-    h('label', { class: 'f' }, 'Type'), chips(S.types.map(t => ({ k: t.k, l: t.e + ' ' + t.l })), it.type, v => it.type = v, false),
+    h('label', { class: 'f' }, 'Type'), chips(S.types.map(t => ({ k: t.k, l: t.e + ' ' + t.l })), it.type, v => { it.type = v; drawRain(); }, false),
     h('label', { class: 'f' }, 'Convient pour quel temps ?'), chips(TEMPS, it.temps, null),
-    h('label', { class: 'switch' }, rain, h('span', {}, 'Supporte la pluie (imperméable, bottines…)')));
+    rainBox);
   const save = async next => {
     if (!it.photo && !it.name.trim()) { toast('Ajoute une photo ou un nom'); return; }
     if (!it.temps.length) { toast('Choisis au moins une météo'); return; }
     it.name = it.name.trim();
+    { const r = roleOf(it); if (r === 'veste' || r === 'chaussures') it.fragile = false; }
     await Store.put('items', it);
     const i = S.items.findIndex(x => x.id === it.id); i >= 0 ? S.items[i] = it : S.items.push(it);
     if (!existing) S.pendingNew.push(it.id);
@@ -662,7 +689,7 @@ function excludeSheet(selected, onDone, title) {
 
 /* ---------- feuille : voyage ---------- */
 function tripSheet() {
-  const t = { id: uid(), name: '', start: addDays(iso(new Date()), 1), legs: [{ id: uid(), city: '', lat: null, lon: null, days: 2, styles: [defaultStyle()] }] };
+  const t = { id: uid(), name: '', start: addDays(iso(new Date()), 1), legs: [newLeg()] };
   const legsBox = h('div', {}); const datesNote = h('small', {});
   const drawLegs = () => {
     let off = 0;
@@ -682,7 +709,15 @@ function tripSheet() {
       } });
       return h('div', { class: 'leg' },
         h('div', { class: 'row sb' }, h('b', {}, 'Étape ' + (i + 1)), t.legs.length > 1 ? h('button', { class: 'btn small danger', type: 'button', onclick: () => { t.legs.splice(i, 1); drawLegs(); } }, 'Retirer') : null),
-        h('div', { style: 'position:relative;margin-top:8px' }, input, sug),
+        h('div', { class: 'chips', style: 'margin-top:8px' },
+          h('button', { type: 'button', class: 'chip' + (!leg.manual ? ' on' : ''), onclick: () => { leg.manual = false; drawLegs(); } }, '🌐 Météo automatique'),
+          h('button', { type: 'button', class: 'chip' + (leg.manual ? ' on' : ''), onclick: () => { leg.manual = true; drawLegs(); } }, '✋ Je saisis la météo')),
+        leg.manual
+          ? h('div', { style: 'margin-top:10px' },
+              h('input', { type: 'text', value: leg.city, placeholder: 'Nom de l\'étape (facultatif)', oninput: e => leg.city = e.target.value }),
+              h('label', { class: 'f' }, 'Quel temps prévu ?'), chips(TEMPS, leg.mTemp, v => leg.mTemp = v, false),
+              h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: leg.mRain, onchange: e => leg.mRain = e.target.checked }), h('span', {}, 'Il va pleuvoir')))
+          : h('div', { style: 'position:relative;margin-top:10px' }, input, sug),
         h('div', { class: 'row sb', style: 'margin-top:12px' },
           h('div', { class: 'stepper' }, h('button', { type: 'button', onclick: () => { if (leg.days > 1) { leg.days--; drawLegs(); } } }, '−'), h('b', {}, plural(leg.days, 'jour', 'jours')), h('button', { type: 'button', onclick: () => { if (leg.days < 30) { leg.days++; drawLegs(); } } }, '+')),
           h('small', {}, from === to ? fmtShort(from) : fmtShort(from) + ' → ' + fmtShort(to))),
@@ -693,24 +728,28 @@ function tripSheet() {
   const body = h('div', {},
     h('label', { class: 'f' }, 'Date de départ'), start,
     legsBox,
-    h('button', { class: 'btn block', style: 'margin-top:12px', type: 'button', onclick: () => { t.legs.push({ id: uid(), city: '', lat: null, lon: null, days: 2, styles: [defaultStyle()] }); drawLegs(); } }, '＋ Ajouter une étape'),
+    h('button', { class: 'btn block', style: 'margin-top:12px', type: 'button', onclick: () => { t.legs.push(newLeg()); drawLegs(); } }, '＋ Ajouter une étape'),
     h('label', { class: 'f' }, 'Nom du voyage (facultatif)'), h('input', { type: 'text', placeholder: 'ex. Tournée famille', oninput: e => t.name = e.target.value }));
   drawLegs();
   const go = async () => {
-    for (const leg of t.legs) {
+    for (const [i, leg] of t.legs.entries()) {
       leg.city = leg.city.trim();
-      if (!leg.city) { toast('Indique la ville de chaque étape'); return; }
-      if (MODE === 'web' && leg.lat == null) {
-        try { const r = await Weather.geocode(leg.city); if (!r.length) { toast('Ville introuvable : ' + leg.city); return; } Object.assign(leg, { city: r[0].city, lat: r[0].lat, lon: r[0].lon }); }
-        catch (e) { toast('Pas de connexion pour chercher « ' + leg.city + ' »'); return; }
+      if (leg.manual) { if (!leg.city) leg.city = 'Étape ' + (i + 1); }
+      else {
+        if (!leg.city) { toast('Indique la ville de chaque étape, ou choisis « Je saisis la météo »'); return; }
+        if (MODE === 'web' && leg.lat == null) {
+          try { const r = await Weather.geocode(leg.city); if (!r.length) { toast('Ville introuvable : ' + leg.city); return; } Object.assign(leg, { city: r[0].city, lat: r[0].lat, lon: r[0].lon }); }
+          catch (e) { leg.manual = true; leg.city = ''; drawLegs(); toast('Pas de connexion : choisis le temps à la main pour cette étape'); return; }
+        }
       }
-      if (!leg.styles.length) { toast('Choisis au moins une activité pour ' + leg.city); return; }
+      if (!leg.styles.length) { toast('Choisis au moins une activité pour ' + (leg.city || 'cette étape')); return; }
     }
     const proceed = async () => {
       const ld = loader('Je regarde la météo…'); let failed = [];
       let off = 0;
       for (const leg of t.legs) {
         const dates = Array.from({ length: leg.days }, (_, k) => addDays(t.start, off + k)); off += leg.days;
+        if (leg.manual) { leg.weather = manualWeather(leg, dates); continue; }
         try { leg.weather = await Weather.forDates(leg, dates); } catch (e) { leg.weather = {}; }
         if (dates.some(d => !leg.weather[d])) failed.push(leg.city);
       }
@@ -794,7 +833,21 @@ function viewTrip(view, trip) {
   const saveTrip = () => Store.put('trips', trip);
   view.append(h('div', { class: 'row', style: 'margin-bottom:8px' }, h('button', { class: 'icon-btn', onclick: () => { S.tripId = null; render(); } }, '‹'),
     h('div', { class: 'grow' }, h('h2', {}, tripTitle(trip)), h('small', {}, fmtShort(trip.start) + ' → ' + fmtShort(addDays(trip.start, tripTotalDays(trip) - 1)) + ' · ' + plural(tripTotalDays(trip), 'jour', 'jours')))));
+  const canFetch = l => !l.manual && (MODE === 'web' ? l.lat != null : !!l.city);
+  const missing = (trip.days || []).some(d => !d.weather && canFetch(trip.legs[d.li]));
+  const retryWeather = async () => {
+    const ld = loader('Je regarde la météo…'); let off = 0;
+    for (const leg of trip.legs) {
+      const dates = Array.from({ length: leg.days }, (_, k) => addDays(trip.start, off + k)); off += leg.days;
+      if (!canFetch(leg) || dates.every(d => (leg.weather || {})[d])) continue;
+      try { leg.weather = { ...(leg.weather || {}), ...(await Weather.forDates(leg, dates)) }; } catch (e) { /* hors ligne */ }
+    }
+    trip.days.forEach(d => { const w = (trip.legs[d.li].weather || {})[d.date]; if (w) d.weather = w; });
+    autoPlan(trip); await saveTrip(); ld.remove(); render();
+    toast(trip.days.some(d => !d.weather && canFetch(trip.legs[d.li])) ? 'Toujours pas de météo, réessaie avec du réseau' : 'Météo récupérée ✓');
+  };
   view.append(h('div', { class: 'row', style: 'margin:8px 0 4px;flex-wrap:wrap' },
+    missing ? h('button', { class: 'btn small primary', onclick: retryWeather }, '🌐 Réessayer la météo') : null,
     h('button', { class: 'btn small', onclick: async () => { autoPlan(trip); await saveTrip(); render(); toast('Valise recalculée'); } }, '🔄 Recalculer'),
     h('button', { class: 'btn small', onclick: () => excludeSheet(trip.excluded, async ids => { trip.excluded = ids; autoPlan(trip); await saveTrip(); render(); toast('Valise recalculée'); }, 'Pièces indisponibles') }, '🚫 Pièces écartées' + ((trip.excluded || []).length ? ' (' + trip.excluded.length + ')' : '')),
     h('button', { class: 'btn small danger', onclick: () => confirmSheet('Supprimer ce voyage ?', 'Supprimer', async () => { await Store.del('trips', trip.id); S.trips = S.trips.filter(x => x.id !== trip.id); S.tripId = null; render(); }) }, 'Supprimer')));
@@ -807,9 +860,9 @@ function viewTrip(view, trip) {
     const hasW = !!day.weather;
     const head = h('div', { class: 'day-h' }, h('span', { class: 'w' }, wIcon(temp, rainy)),
       h('div', { class: 'grow' }, h('div', { class: 'date' }, fmtDay(day.date)),
-        h('small', {}, hasW ? Math.round(w.tmin) + '° / ' + Math.round(w.tmax) + '°' + (w.rain >= 0.5 ? ' · ' + Math.round(w.rain) + ' mm' : '') + (w.src === 'an dernier' ? ' · repère an dernier' : w.src === 'normale' ? ' · normale de saison' : '') : 'météo non récupérée')),
+        h('small', {}, wText(w, hasW))),
       h('button', { class: 'chip on', style: 'background:var(--green)', onclick: async () => { const k = TEMPS.map(t => t.k); day.tempOverride = k[(k.indexOf(temp) + 1) % 4]; autoPlanDay(trip, day); await saveTrip(); render(); } }, TEMP_LABEL[temp]),
-      h('button', { class: 'chip' + (rainy ? ' on' : ''), onclick: async () => { day.rainOverride = !rainy; await saveTrip(); render(); } }, '☔'));
+      h('button', { class: 'chip' + (rainy ? ' on' : ''), onclick: async () => { day.rainOverride = !rainy; autoPlanDay(trip, day); await saveTrip(); render(); } }, '☔'));
     const slots = day.slots.map((slot, si) => {
       const o = slot.outfitId && outfitById(slot.outfitId);
       if (!o) return h('div', { class: 'slot gap' }, h('div', { class: 'grow' }, h('div', { class: 'st' }, slot.style), h('div', { class: 'warn' }, 'Aucune tenue « ' + slot.style + ' » pour ce temps.')),
@@ -840,7 +893,11 @@ function viewTrip(view, trip) {
     view.append(h('div', { class: 'card' }, h('b', {}, t.e + ' ' + t.l), ...rows.map(({ item, dates }) => checkRow(trip, item.id, item.name || t.l, item.photo, t.e, plural(dates.length, 'jour', 'jours')))));
   });
   const eList = essentialsFor(trip);
-  view.append(h('div', { class: 'section-title' }, 'Essentiels'), h('div', { class: 'card' }, ...eList.map((txt, i) => checkRow(trip, 'e' + i + txt, txt, null, null, ''))));
+  const rainDays = (trip.days || []).filter(d => dayInfo(d).rainy);
+  const umbrella = rainDays.length
+    ? h('div', { class: 'umbrella' }, checkRow(trip, 'umbrella', '☂️ Parapluie', null, null, 'Pluie prévue : ' + rainDays.map(d => fmtDay(d.date)).join(', ')))
+    : null;
+  view.append(h('div', { class: 'section-title' }, 'Essentiels'), h('div', { class: 'card' }, umbrella, ...eList.map((txt, i) => checkRow(trip, 'e' + i + txt, txt, null, null, ''))));
 }
 function autoPlanDay(trip, day) {
   // si on change la météo d'un jour, on re-choisit ses tenues parmi les mieux adaptées

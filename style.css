@@ -155,3 +155,7 @@ nav.tabs{background:#fffaff;border-top:1px solid var(--line)}
 .intro .go{position:absolute;bottom:calc(30px + env(safe-area-inset-bottom));border:0;border-radius:999px;padding:14px 34px;font-weight:600;color:#fff;background:linear-gradient(135deg,#9a5be0,#7a3fc4);box-shadow:0 8px 22px rgba(94,44,165,.35)}
 @keyframes rise{from{opacity:0;transform:translateY(18px)}}
 @media (prefers-reduced-motion:reduce){.intro,.intro .msg{animation:none!important}}
+
+.umbrella{border:2px solid #4f6fe0;background:#eef2ff;border-radius:14px;padding:2px 12px;margin-bottom:8px}
+.umbrella .check{border:0}
+.umbrella .check .nm{font-weight:700;color:#2f4bb8}
