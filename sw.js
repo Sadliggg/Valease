@@ -1,7 +1,7 @@
 // © 2026 Sadliggg — PolyForm Noncommercial License 1.0.0 (voir le fichier LICENSE)
 // Service worker : met l'appli en cache pour qu'elle fonctionne hors ligne.
 // Les appels météo (autres domaines) ne sont jamais mis en cache.
-const CACHE = 'valise-v6';
+const CACHE = 'valise-v8';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest',
   'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 

@@ -108,10 +108,11 @@ const Store = {
 
 /* ---------- état ---------- */
 const S = { types: DEFAULT_TYPES.map(t => ({ ...t })), items: [], outfits: [], trips: [], refused: [], essentials: DEFAULT_ESSENTIALS.slice(), styles: DEFAULT_STYLES.slice(),
-  seenIntro: false, tab: 'trips', tripId: null, filter: 'all', installEvt: null };
+  pendingNew: [], seenIntro: false, tab: 'trips', tripId: null, filter: 'all', installEvt: null };
 const saveMeta = (id, list) => Store.put('meta', { id, list });
 const itemById = id => S.items.find(i => i.id === id);
 const outfitById = id => S.outfits.find(o => o.id === id);
+const defaultStyle = () => (S.styles.includes('casual') ? 'casual' : S.styles[0]);
 const styleOpts = () => S.styles.map(s => ({ k: s, l: s.charAt(0).toUpperCase() + s.slice(1) }));
 
 async function loadAll() {
@@ -156,19 +157,22 @@ function rainOfItems(ids) {
   const shoes = items.filter(i => roleOf(i) === 'chaussures');
   return (outer.length ? outer.some(i => i.rain) : true) && (shoes.length ? shoes.every(i => i.rain) : true);
 }
-function randomCombo() {
+function randomCombo(must, exclude) {
   const by = t => S.items.filter(i => roleOf(i) === t);
+  const mr = must ? roleOf(must) : null;   // pièce à inclure obligatoirement (nouveau vêtement)
   for (let n = 0; n < 300; n++) {
-    const robe = by('robe').length && (!by('haut').length || !by('bas').length || Math.random() < 0.25);
+    const robe = mr === 'robe' ? true : (mr === 'haut' || mr === 'bas') ? false
+      : by('robe').length && (!by('haut').length || !by('bas').length || Math.random() < 0.25);
     const parts = [];
-    if (robe) parts.push(pick(by('robe')));
-    else { if (!by('haut').length || !by('bas').length) return null; parts.push(pick(by('haut')), pick(by('bas'))); }
-    if (by('veste').length && Math.random() < 0.7) parts.push(pick(by('veste')));
-    if (by('chaussures').length) parts.push(pick(by('chaussures')));
+    if (robe) parts.push(mr === 'robe' ? must : pick(by('robe')));
+    else { if (!by('haut').length || !by('bas').length) return null; parts.push(mr === 'haut' ? must : pick(by('haut')), mr === 'bas' ? must : pick(by('bas'))); }
+    if (mr === 'veste') parts.push(must); else if (by('veste').length && Math.random() < 0.7) parts.push(pick(by('veste')));
+    if (mr === 'chaussures') parts.push(must); else if (by('chaussures').length) parts.push(pick(by('chaussures')));
+    if (mr === 'accessoire') parts.push(must);
     const ids = parts.map(p => p.id);
     if (!tempsOfItems(ids).length || isRefused(ids)) continue;
     const sg = sigOf(ids);
-    if (S.outfits.some(o => sigOf(o.items) === sg)) continue;
+    if (S.outfits.some(o => sigOf(o.items) === sg) || (exclude && exclude.has(sg))) continue;
     return ids;
   }
   return null;
@@ -349,8 +353,12 @@ function itemSheet(existing, defaults = {}) {
     it.name = it.name.trim();
     await Store.put('items', it);
     const i = S.items.findIndex(x => x.id === it.id); i >= 0 ? S.items[i] = it : S.items.push(it);
+    if (!existing) S.pendingNew.push(it.id);
     s.close(); render();
-    if (next) itemSheet(null, { type: it.type }); else toast('Vêtement enregistré ✓');
+    if (next) { itemSheet(null, { type: it.type }); return; }
+    const fresh = S.pendingNew.filter(itemById);
+    if (!existing && fresh.length && fresh.some(id => randomCombo(itemById(id)))) { S.pendingNew = []; suggestSheet({ focus: fresh }); }
+    else toast('Vêtement enregistré ✓' + (existing ? '' : ' · ajoute d\'autres pièces pour voir des idées de tenues'));
   };
   const footer = [];
   if (existing) footer.push(h('button', { class: 'btn danger', onclick: () => confirmSheet('Supprimer ce vêtement ? Il sera retiré de ses tenues.', 'Supprimer', async () => {
@@ -431,21 +439,49 @@ function outfitSheet(existing, preset = {}) {
 }
 
 /* ---------- feuille : suggestions de tenues à valider ---------- */
-function suggestSheet() {
+function suggestSheet(opts = {}) {
+  const focus = (opts.focus || []).filter(itemById);            // vêtements qui viennent d'être ajoutés
   const body = h('div', {});
-  let rejecting = null; let pairSel = [];
+  const state = { seen: new Set(), shown: 0, accepted: 0, cap: focus.length ? Math.min(12, 4 + 2 * focus.length) : Infinity };
+  let rejecting = null, pairSel = [], cur = null; const styles = [];
+  const nextCombo = () => {
+    const k = focus.length ? state.shown % focus.length : 0;
+    const order = focus.length ? focus.slice(k).concat(focus.slice(0, k)) : [null];
+    for (const f of order) { const ids = randomCombo(f ? itemById(f) : null, state.seen); if (ids) return ids; }
+    return null;
+  };
+  const endCard = capped => body.replaceChildren(h('div', { class: 'empty' }, flower({ size: 54, petal: PETALS[0], cls: 'fl' }),
+    capped ? 'Voilà pour cette série ! ' + (state.accepted ? 'Tu as validé ' + plural(state.accepted, 'tenue', 'tenues') + ' 🎉' : '')
+      : 'Plus de nouvelle combinaison à proposer pour l\'instant. Ajoute des vêtements pour en voir d\'autres !'),
+    h('div', { class: 'row' }, h('button', { class: 'btn grow', onclick: () => s.close() }, 'Terminer'),
+      capped ? h('button', { class: 'btn primary grow', onclick: () => { state.cap += 6; draw(); } }, 'Encore des idées') : null));
+  const done = () => { cur = null; rejecting = null; state.shown++; draw(); };
+  const accept = async ids => {
+    if (!styles.length) { toast('Choisis au moins un style pour cette tenue'); return; }
+    const o = { id: uid(), name: '', items: ids.slice(), styles: [...styles], temps: tempsOfItems(ids), rain: rainOfItems(ids) };
+    await Store.put('outfits', o); S.outfits.push(o);
+    S.refused = S.refused.filter(r => !r.split('|').every(x => ids.includes(x))); await saveMeta('refused', S.refused);
+    state.accepted++; styles.length = 0; toast('Tenue enregistrée ✓'); render(); done();
+  };
+  const reject = async ids => { S.refused.push(sigOf(ids)); await saveMeta('refused', S.refused); toast('Noté, je ne proposerai plus ça'); done(); };
   const draw = () => {
-    const ids = rejecting || randomCombo();
-    if (!ids) { body.replaceChildren(h('div', { class: 'empty' }, flower({ size: 54, petal: PETALS[0], cls: 'fl' }), 'Plus de nouvelle combinaison à proposer pour l\'instant. Ajoute des vêtements pour en voir d\'autres !')); return; }
-    cur = ids;
+    if (!rejecting && !cur) {
+      if (state.shown >= state.cap) { endCard(true); return; }
+      cur = nextCombo(); if (cur) state.seen.add(sigOf(cur));
+    }
+    const ids = rejecting || cur;
+    if (!ids) { endCard(false); return; }
     const items = ids.map(itemById);
     if (!rejecting) {
-      body.replaceChildren(h('div', { class: 'sugg-card' }, h('small', {}, 'Ces pièces vont-elles bien ensemble ?'),
+      body.replaceChildren(h('div', { class: 'sugg-card' },
+        h('small', {}, focus.length ? 'Une idée avec tes nouveaux vêtements' : 'Idée de tenue'), h('br'), h('b', {}, 'Ces pièces vont-elles bien ensemble ?'),
         h('div', { class: 'grid' }, items.map(i => thumbEl(i))),
-        h('div', { class: 'row' },
+        h('label', { class: 'f', style: 'text-align:left;margin-top:4px' }, 'Si oui, pour quelle occasion ?'), chips(styleOpts(), styles, null),
+        h('div', { class: 'row', style: 'margin-top:14px' },
           h('button', { class: 'btn grow', onclick: () => { rejecting = ids; pairSel = []; draw(); } }, '👎 Non'),
-          h('button', { class: 'btn grow', onclick: () => { cur = null; draw(); } }, 'Passer'),
-          h('button', { class: 'btn primary grow', onclick: () => { s.close(); outfitSheet(null, { items: ids, temps: tempsOfItems(ids), rain: rainOfItems(ids) }); } }, '👍 Oui'))));
+          h('button', { class: 'btn grow', onclick: done }, 'Passer'),
+          h('button', { class: 'btn primary grow', onclick: () => accept(ids) }, '👍 Oui')),
+        h('button', { class: 'btn small', style: 'margin-top:12px', onclick: () => { s.close(); outfitSheet(null, { items: ids, styles: [...styles], temps: tempsOfItems(ids), rain: rainOfItems(ids) }); } }, 'Modifier avant d\'enregistrer')));
     } else {
       body.replaceChildren(h('div', { class: 'sugg-card' }, h('b', {}, 'Qu\'est-ce qui ne va pas ?'), h('br'), h('small', {}, 'Touche les 2 pièces qui ne vont pas ensemble, ou refuse toute la tenue.'),
         h('div', { class: 'grid' }, items.map(i => thumbEl(i, { sel: pairSel.includes(i.id), onclick: () => {
@@ -456,12 +492,9 @@ function suggestSheet() {
           h('button', { class: 'btn primary grow', disabled: pairSel.length !== 2, onclick: () => reject(pairSel) }, 'Ces 2 pièces'))));
     }
   };
-  let cur = null;
-  const reject = async ids => { S.refused.push(sigOf(ids)); await saveMeta('refused', S.refused); rejecting = null; toast('Noté, je ne proposerai plus ça'); draw(); };
   draw();
-  const s = openSheet('Tenues à valider', body);
+  const s = openSheet(focus.length ? 'Nouvelles idées de tenues' : 'Tenues à valider', body);
 }
-
 
 /* ---------- feuille : gérer les catégories de vêtements ---------- */
 function typesSheet() {
@@ -511,6 +544,64 @@ function typesSheet() {
   openSheet('Catégories de vêtements', body);
 }
 
+
+/* ---------- feuille : gérer les styles / activités ---------- */
+function stylesSheet() {
+  const list = h('div', {});
+  const label = x => x.charAt(0).toUpperCase() + x.slice(1);
+  const countOf = st => S.outfits.filter(o => o.styles.includes(st)).length;
+  const persist = async () => { await saveMeta('styles', S.styles); render(); };
+  const swap = (arr, a, b) => [...new Set(arr.map(x => x === a ? b : x))];
+  // remplace le style a par b partout : tenues, étapes des voyages et tenues planifiées
+  const changeEverywhere = async (a, b) => {
+    for (const o of S.outfits) if (o.styles.includes(a)) { o.styles = swap(o.styles, a, b); await Store.put('outfits', o); }
+    for (const t of S.trips) {
+      let ch = false;
+      t.legs.forEach(l => { if (l.styles.includes(a)) { l.styles = swap(l.styles, a, b); ch = true; } });
+      (t.days || []).forEach(d => d.slots.forEach(sl => { if (sl.style === a) { sl.style = b; ch = true; } }));
+      if (ch) await Store.put('trips', t);
+    }
+  };
+  const del = st => {
+    if (S.styles.length <= 1) { toast('Il faut garder au moins un style'); return; }
+    const n = countOf(st); const others = S.styles.filter(x => x !== st);
+    const dest = h('select', {}, others.map(x => h('option', { value: x }, label(x))));
+    const body = h('div', {}, h('p', {}, 'Supprimer « ' + label(st) + ' » ? Les tenues et voyages qui l\'utilisent passeront dans le style choisi ci-dessous' + (n ? ' (' + plural(n, 'tenue concernée', 'tenues concernées') + ').' : '.')), dest);
+    const sh = openSheet('Supprimer le style', body, { footer: [h('button', { class: 'btn', onclick: () => sh.close() }, 'Annuler'),
+      h('button', { class: 'btn primary', onclick: async () => {
+        await changeEverywhere(st, dest.value); S.styles = S.styles.filter(x => x !== st); sh.close(); await persist(); draw();
+      } }, 'Supprimer')] });
+  };
+  const draw = () => list.replaceChildren(...S.styles.map(st => {
+    const row = h('div', { class: 'card' });
+    const show = () => row.replaceChildren(h('div', { class: 'row sb' },
+      h('div', { class: 'grow' }, h('b', {}, label(st)), h('div', {}, h('small', {}, plural(countOf(st), 'tenue', 'tenues')))),
+      h('button', { class: 'btn small', onclick: edit }, 'Modifier')));
+    const edit = () => {
+      const nm = h('input', { type: 'text', value: st });
+      row.replaceChildren(nm, h('div', { class: 'row', style: 'margin-top:12px' }, h('button', { class: 'btn small danger', onclick: () => del(st) }, 'Supprimer'), h('button', { class: 'btn small grow', onclick: show }, 'Annuler'),
+        h('button', { class: 'btn small primary grow', onclick: async () => {
+          const v = nm.value.trim().toLowerCase(); if (!v) { toast('Donne un nom'); return; }
+          if (v !== st && S.styles.includes(v)) { toast('Ce style existe déjà'); return; }
+          if (v !== st) { await changeEverywhere(st, v); S.styles = S.styles.map(x => x === st ? v : x); await persist(); }
+          draw();
+        } }, 'OK')));
+    };
+    show(); return row;
+  }));
+  const nName = h('input', { type: 'text', placeholder: 'ex. brunch, plage, entretien…' });
+  draw();
+  const body = h('div', {}, h('small', {}, 'Les styles servent à classer tes tenues (chic, casual…) et à choisir tes activités pendant un voyage.'),
+    h('div', { style: 'margin-top:12px' }, list),
+    h('div', { class: 'section-title' }, 'Nouveau style'),
+    h('div', { class: 'row' }, nName, h('button', { class: 'btn primary', onclick: async () => {
+      const v = nName.value.trim().toLowerCase(); if (!v) { toast('Donne un nom'); return; }
+      if (S.styles.includes(v)) { toast('Ce style existe déjà'); return; }
+      S.styles.push(v); nName.value = ''; await persist(); draw(); toast('Style ajouté ✓');
+    } }, 'Ajouter')));
+  openSheet('Styles et activités', body);
+}
+
 /* ---------- feuille : paramètres ---------- */
 function settingsSheet() {
   const ess = h('textarea', {}, S.essentials.join('\n'));
@@ -519,6 +610,7 @@ function settingsSheet() {
     h('button', { class: 'btn block', style: 'margin-top:10px', onclick: async () => {
       S.essentials = ess.value.split('\n').map(x => x.trim()).filter(Boolean); await saveMeta('essentials', S.essentials); toast('Essentiels enregistrés ✓'); render();
     } }, 'Enregistrer la liste'),
+    h('button', { class: 'btn block', style: 'margin-top:14px', onclick: stylesSheet }, '🏷️ Gérer les styles et activités'),
     h('div', { class: 'section-title' }, 'Sauvegarde'),
     MODE === 'web' ? h('button', { class: 'btn block', onclick: exportData }, '⬇️ Exporter mes données (fichier)') : null,
     MODE === 'web' ? h('label', { class: 'btn block', style: 'margin-top:10px;text-align:center' }, '⬆️ Importer une sauvegarde',
@@ -570,7 +662,7 @@ function excludeSheet(selected, onDone, title) {
 
 /* ---------- feuille : voyage ---------- */
 function tripSheet() {
-  const t = { id: uid(), name: '', start: addDays(iso(new Date()), 1), legs: [{ id: uid(), city: '', lat: null, lon: null, days: 2, styles: ['casual'] }] };
+  const t = { id: uid(), name: '', start: addDays(iso(new Date()), 1), legs: [{ id: uid(), city: '', lat: null, lon: null, days: 2, styles: [defaultStyle()] }] };
   const legsBox = h('div', {}); const datesNote = h('small', {});
   const drawLegs = () => {
     let off = 0;
@@ -601,7 +693,7 @@ function tripSheet() {
   const body = h('div', {},
     h('label', { class: 'f' }, 'Date de départ'), start,
     legsBox,
-    h('button', { class: 'btn block', style: 'margin-top:12px', type: 'button', onclick: () => { t.legs.push({ id: uid(), city: '', lat: null, lon: null, days: 2, styles: ['casual'] }); drawLegs(); } }, '＋ Ajouter une étape'),
+    h('button', { class: 'btn block', style: 'margin-top:12px', type: 'button', onclick: () => { t.legs.push({ id: uid(), city: '', lat: null, lon: null, days: 2, styles: [defaultStyle()] }); drawLegs(); } }, '＋ Ajouter une étape'),
     h('label', { class: 'f' }, 'Nom du voyage (facultatif)'), h('input', { type: 'text', placeholder: 'ex. Tournée famille', oninput: e => t.name = e.target.value }));
   drawLegs();
   const go = async () => {
@@ -673,7 +765,8 @@ function viewWardrobe(view) {
 
 function viewOutfits(view) {
   view.append(h('div', { class: 'row sb' }, h('div', {}, h('h2', {}, 'Mes tenues'), h('small', {}, plural(S.outfits.length, 'tenue', 'tenues'))),
-    S.items.length >= 3 ? h('button', { class: 'btn green small', onclick: suggestSheet }, '✨ Valider des idées') : null));
+    h('div', { class: 'row', style: 'gap:8px' }, h('button', { class: 'btn small', onclick: stylesSheet }, '🏷️ Styles'),
+      S.items.length >= 3 ? h('button', { class: 'btn green small', onclick: () => suggestSheet() }, '✨ Idées') : null)));
   if (!S.outfits.length) { view.append(h('div', { class: 'empty' }, flower({ size: 54, petal: PETALS[2], cls: 'fl' }), S.items.length < 3 ? 'Ajoute d\'abord quelques vêtements, puis compose tes tenues ici.' : 'Compose une tenue avec ＋, ou touche « Valider des idées » : je propose des associations, tu dis oui ou non.')); return; }
   view.append(h('div', { style: 'margin-top:14px' }), ...S.outfits.map(o => h('div', { class: 'card tap row', onclick: () => outfitSheet(o) },
     collage(o.items), h('div', { class: 'grow' }, h('b', {}, o.name || o.items.map(itemById).filter(Boolean).map(i => i.name || TYPE[i.type].l).join(' + ')),
